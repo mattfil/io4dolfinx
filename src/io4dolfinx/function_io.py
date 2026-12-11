@@ -192,27 +192,33 @@ class _ReadField:
         valid = bool(np.all((indices >= 0) & (indices < num_global)))
         if not self.comm.allreduce(valid, op=MPI.LAND):
             raise ValueError(f"Stored dofs for '{request.name}' do not match the target space")
-        owners = mesh_data.owners(self.backend, indices, num_global)
         start = (
             compute_local_range(self.comm, num_global)[0]
             if self.backend.read_mode == ReadMode.parallel
             else 0
         )
-        self.values_to_cells = _IndexExchange(self.comm, owners, indices, batch.stack, start)
+        self.blocks = _transformation_blocks(V)
         local_cells, dof_pos = positions
         cells = V.mesh.topology.original_cell_index[local_cells]
         owners = mesh_data.owners(self.backend, cells, mesh_data.num_cells)
-        # Cell-major unrolled positions in the stored dofmap, not stored DOF numbers.
-        self.cells_to_target = _IndexExchange(
-            self.comm,
-            owners,
-            cells * self.width + dof_pos,
-            batch.stack,
-            mesh_data.start * self.width,
-        )
-        self.blocks = _transformation_blocks(V)
-        self.transform = bool(self.blocks)
-        if self.transform:
+        cell_start = mesh_data.start * self.width
+        with ExitStack() as lookup_stack:
+            cells_to_target = _IndexExchange(
+                self.comm,
+                owners,
+                cells * self.width + dof_pos,
+                batch.stack if self.blocks else lookup_stack,
+                cell_start,
+            )
+            # Resolve each target DOF to its stored DOF number during setup. When
+            # transforms are required, each snapshot still needs whole cell rows.
+            self.cells_to_target = cells_to_target if self.blocks else None
+            if self.cells_to_target is None:
+                indices = cells_to_target.exchange(indices, cell_start)
+
+        owners = mesh_data.owners(self.backend, indices, num_global)
+        self.values_exchange = _IndexExchange(self.comm, owners, indices, batch.stack, start)
+        if self.blocks:
             local_input_cells = mesh_data.cells - mesh_data.start
             self.input_perms = mesh_data.input_perms()[local_input_cells]
             self.order = unroll_insert_position(local_input_cells, self.width)
@@ -228,20 +234,21 @@ class _ReadField:
         target_dtype = self.request.function.x.array.dtype
         if not np.can_cast(values.dtype, target_dtype, casting="same_kind"):
             raise ValueError(f"Cannot read {values.dtype} values into {target_dtype}")
-        values = self.values_to_cells.exchange(values, start)
-        if self.transform:
-            ordered = values[self.order].copy()
-            rows = ordered.reshape(-1, self.width)
-            for selection, element, bs in self.blocks:
-                block = np.ascontiguousarray(rows[:, selection]).reshape(-1)
-                if block.size:
-                    element.Tt_apply(block, self.input_perms, bs)
-                    element.Tt_inv_apply(block, self.mesh_data.perms, bs)
-                    rows[:, selection] = block.reshape(
-                        rows.shape[0], selection.stop - selection.start
-                    )
-            values = ordered[self.inverse]
-        return self.cells_to_target.exchange(values, self.mesh_data.start * self.width)
+        values = self.values_exchange.exchange(values, start)
+        if self.cells_to_target is None:
+            return values
+
+        ordered = values[self.order].copy()
+        rows = ordered.reshape(-1, self.width)
+        for selection, element, bs in self.blocks:
+            block = np.ascontiguousarray(rows[:, selection]).reshape(-1)
+            if block.size:
+                element.Tt_apply(block, self.input_perms, bs)
+                element.Tt_inv_apply(block, self.mesh_data.perms, bs)
+                rows[:, selection] = block.reshape(rows.shape[0], selection.stop - selection.start)
+        return self.cells_to_target.exchange(
+            ordered[self.inverse], self.mesh_data.start * self.width
+        )
 
 
 class _FunctionBatch:

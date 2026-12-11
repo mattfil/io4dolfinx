@@ -98,7 +98,7 @@ def test_heterogeneous_incremental(shared_tmp_path, batch_backend, dtype, on_inp
 
 
 @pytest.mark.parametrize("on_input_mesh", [False, True])
-@pytest.mark.parametrize("family, degree", [("Lagrange", 2), ("N1curl", 2), ("RT", 2)])
+@pytest.mark.parametrize("family, degree", [("Lagrange", 2), ("DG", 1), ("N1curl", 2), ("RT", 2)])
 def test_reuse_and_orientation(
     shared_tmp_path, batch_backend, on_input_mesh, family, degree, monkeypatch
 ):
@@ -143,9 +143,20 @@ def test_reuse_and_orientation(
         def no_setup(*args, **kwargs):
             raise AssertionError("Correspondence was rebuilt during a snapshot read")
 
+        exchange = function_io._IndexExchange.exchange
+        exchanges = []
+
+        def exchange_values(*args, **kwargs):
+            exchanges.append(1)
+            return exchange(*args, **kwargs)
+
+        monkeypatch.setattr(function_io._IndexExchange, "exchange", exchange_values)
         monkeypatch.setattr(function_io, "_IndexExchange", no_setup)
+        expected_exchanges = 2 if family in ("N1curl", "RT") else 1
         for time in (1.0, 0.0, 0.5):
+            exchanges.clear()
             reader.read(time)
+            assert len(exchanges) == expected_exchanges
             expected = dolfinx.fem.Function(v.function_space)
             expected.interpolate(lambda x: expression(x, time))
             np.testing.assert_allclose(v.x.array, expected.x.array, atol=2e-13)
