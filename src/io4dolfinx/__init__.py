@@ -26,6 +26,13 @@ from .checkpointing import (
     write_point_data,
 )
 from .converter import convert
+from .function_io import (
+    FunctionReader,
+    FunctionRequest,
+    FunctionWriter,
+    read_functions,
+    write_functions,
+)
 from .readers import (
     read_cell_data,
     read_function_from_legacy_h5,
@@ -49,6 +56,11 @@ __program_name__ = meta["Name"]
 
 __all__ = [
     "FileMode",
+    "FunctionReader",
+    "FunctionRequest",
+    "FunctionWriter",
+    "read_functions",
+    "write_functions",
     "write_meshtags",
     "read_meshtags",
     "read_cell_data",

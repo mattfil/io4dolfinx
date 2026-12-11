@@ -16,6 +16,7 @@ import numpy as np
 from .backends import FileMode, get_backend
 from .format import stamp
 from .structures import FunctionData, MeshData
+from .utils import unroll_dofmap
 
 
 def prepare_meshdata_for_storage(mesh: dolfinx.mesh.Mesh, store_partition_info: bool) -> MeshData:
@@ -158,3 +159,70 @@ def write_function(
     backend_cls = get_backend(backend)
     backend_args = backend_cls.get_default_backend_args(backend_args)
     backend_cls.write_function(filename, comm, u=u, time=time, backend_args=backend_args, mode=mode)
+
+
+def prepare_functiondata_for_storage(
+    u: dolfinx.fem.Function, name: str | None = None, *, on_input_mesh: bool = False
+) -> FunctionData:
+    """Prepare a function's static checkpoint layout and its current owned values.
+
+    A reusable writer keeps this layout and replaces only ``values`` on later writes.
+    """
+    if on_input_mesh:
+        from .original_checkpoint import create_function_data_on_original_mesh
+
+        return create_function_data_on_original_mesh(u, name)
+    dofmap = u.function_space.dofmap
+    values = u.x.array
+    mesh = u.function_space.mesh
+    cell_perm = fenicsx_compat.cell_permutation_info(mesh.topology)
+    num_cells_local = mesh.topology.index_map(mesh.topology.dim).size_local
+    local_cell_range = mesh.topology.index_map(mesh.topology.dim).local_range
+    num_cells_global = mesh.topology.index_map(mesh.topology.dim).size_global
+
+    # Convert local dofmap into global_dofmap
+    dmap = dofmap.list
+    num_dofs_per_cell = dmap.shape[1]
+    dofmap_bs = dofmap.bs
+    num_dofs_local_dmap = num_cells_local * num_dofs_per_cell * dofmap_bs
+    index_map_bs = dofmap.index_map_bs
+
+    # Unroll dofmap for block size
+    unrolled_dofmap = unroll_dofmap(dofmap.list[:num_cells_local, :], dofmap_bs)
+    dmap_loc = (unrolled_dofmap // index_map_bs).reshape(-1)
+    dmap_rem = (unrolled_dofmap % index_map_bs).reshape(-1)
+
+    # Convert imap index to global index
+    imap_global = dofmap.index_map.local_to_global(dmap_loc)
+    dofmap_global = imap_global * index_map_bs + dmap_rem
+    dofmap_imap = fenicsx_compat.create_index_map(
+        mesh.comm,
+        num_dofs_local_dmap,
+        np.empty(0, dtype=np.int64),
+        np.empty(0, dtype=np.int32),
+    )
+
+    # Compute dofmap offsets
+    local_dofmap_offsets = np.arange(num_cells_local + 1, dtype=np.int64)
+    local_dofmap_offsets[:] *= num_dofs_per_cell * dofmap_bs
+    local_dofmap_offsets += dofmap_imap.local_range[0]
+
+    num_dofs_global = dofmap.index_map.size_global * dofmap.index_map_bs
+    local_dof_range = np.asarray(dofmap.index_map.local_range) * dofmap.index_map_bs
+    num_dofs_local = local_dof_range[1] - local_dof_range[0]
+
+    # Create internal data structure for function data to write to file
+    return FunctionData(
+        metadata=stamp(),
+        cell_permutations=cell_perm[:num_cells_local].copy(),
+        local_cell_range=local_cell_range,
+        num_cells_global=num_cells_global,
+        dofmap_array=dofmap_global,
+        dofmap_offsets=local_dofmap_offsets,
+        dofmap_range=dofmap_imap.local_range,
+        global_dofs_in_dofmap=dofmap_imap.size_global,
+        values=values[:num_dofs_local].copy(),
+        dof_range=(local_dof_range[0], local_dof_range[1]),
+        num_dofs_global=num_dofs_global,
+        name=name or u.name,
+    )

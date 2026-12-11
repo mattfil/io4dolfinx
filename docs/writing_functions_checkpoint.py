@@ -3,6 +3,8 @@
 # to store meshes with io4dolfinx.
 # This section will explain how to store {py:class}`functions<dolfinx.fem.Function>`,
 # and how to read them back in.
+# For repeated snapshots or several fields, see
+# [Reusing function checkpoint correspondence](./batched_functions).
 
 # We start by creating a {py:class}`mesh<dolfinx.mesh.Mesh>`
 

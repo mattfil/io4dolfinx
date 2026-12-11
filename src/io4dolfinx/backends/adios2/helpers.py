@@ -219,7 +219,8 @@ def read_adjacency_list(
         # The offsets are one longer than the number of nodes, so read one row more
         in_offsets, _, _ = read_local_rows(adios_file, comm, offsets_name, overlap=1)
         shape = adios_file.io.InquireVariable(offsets_name).Shape()
-        in_offsets = in_offsets.squeeze()
+        # An empty cell partition still has one offset; keep it one-dimensional.
+        in_offsets = in_offsets.reshape(-1)
 
         # Assuming dofmap is saved in stame step
         # Get the relevant part of the dofmap

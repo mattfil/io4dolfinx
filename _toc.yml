@@ -26,6 +26,7 @@ parts:
   - caption: Writing and reading functions
     chapters:
     - file: "docs/writing_functions_checkpoint"
+    - file: "docs/batched_functions"
     - file: "docs/snapshot_checkpoint"
     - file: "docs/original_checkpoint"
     - file: "docs/checkpoint_format"

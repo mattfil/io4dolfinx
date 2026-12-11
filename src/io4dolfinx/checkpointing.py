@@ -21,30 +21,21 @@ import numpy as np
 import numpy.typing as npt
 import ufl
 
-from .backends import FileMode, ReadMode, get_backend, get_mesh_name, with_mesh_name
+from .backends import FileMode, get_backend, get_mesh_name, with_mesh_name
 from .comm_helpers import (
-    send_and_recv_cell_perm,
-    send_dofmap_and_recv_values,
-    send_dofs_and_recv_values,
     send_to_input_order,
 )
 from .format import check_appendable, check_readable, object_metadata, stamp
-from .original_checkpoint import create_function_data_on_original_mesh, create_original_mesh_data
+from .original_checkpoint import create_original_mesh_data
 from .readers import create_geometry_function_space
-from .structures import ArrayData, FunctionData, MeshTagsData, ReadMixedMeshData
+from .structures import ArrayData, MeshTagsData, ReadMixedMeshData
 from .utils import (
     check_file_exists,
-    compute_dofmap_pos,
-    compute_local_range,
     coordinate_element,
     create_mixed_mesh,
-    index_owner,
     input_cell_index,
-    unroll_dofmap,
-    unroll_insert_position,
 )
 from .writers import prepare_meshdata_for_storage
-from .writers import write_function as _internal_function_writer
 from .writers import write_mesh as _internal_mesh_writer
 
 __all__ = [
@@ -323,138 +314,17 @@ def read_function(
             mesh written without an explicit name, so existing checkpoints and
             call sites are unaffected.
     """
-    backend_args = with_mesh_name(backend_args, mesh_name)
-    logger.debug(
-        f"Reading function checkpoint from {filename} for function {name or u.name} at time {time}"
-    )
-    logger.debug(
-        f"Using {backend} backend with arguments {backend_args} to read function checkpoint"
-    )
-    check_file_exists(filename)
-
-    mesh = u.function_space.mesh
-    comm = mesh.comm
-    if name is None:
-        name = u.name
+    from .function_io import FunctionRequest, read_functions
 
     check_file_exists(filename)
-    backend_cls = get_backend(backend)
-    backend_args = backend_cls.get_default_backend_args(backend_args)
-    check_readable(
-        object_metadata(backend_cls, filename, comm, "function", name, backend_args),
-        f"Function '{name}' in {filename}",
+    read_functions(
+        filename,
+        [FunctionRequest(u, name=name)],
+        time=time,
+        backend_args=backend_args,
+        backend=backend,
+        mesh_name=mesh_name,
     )
-
-    # Compute index of input cells and get cell permutation
-    num_owned_cells = mesh.topology.index_map(mesh.topology.dim).size_local
-    input_cells = mesh.topology.original_cell_index[:num_owned_cells]
-    cell_perm = fenicsx_compat.cell_permutation_info(mesh.topology)[:num_owned_cells]
-
-    # Compute mesh->input communicator
-    # 1.1 Compute mesh->input communicator
-    num_cells_global = mesh.topology.index_map(mesh.topology.dim).size_global
-    owners: npt.NDArray[np.int32]
-    if backend_cls.read_mode == ReadMode.serial:
-        owners = np.zeros(len(input_cells), dtype=np.int32)
-    elif backend_cls.read_mode == ReadMode.parallel:
-        owners = index_owner(mesh.comm, input_cells, num_cells_global)
-    else:
-        raise NotImplementedError(f"{backend_cls.read_mode} not implemented")
-    # -------------------Step 2------------------------------------
-    # Send and receive global cell index and cell perm
-    inc_cells, inc_perms = send_and_recv_cell_perm(input_cells, cell_perm, owners, mesh.comm)
-
-    input_dofmap = backend_cls.read_dofmap(filename, comm, name, backend_args)
-
-    # Compute owner of dofs in dofmap
-    dof_owner: npt.NDArray[np.int32]
-    if backend_cls.read_mode == ReadMode.serial:
-        dof_owner = np.zeros(len(input_dofmap.array), dtype=np.int32)
-    elif backend_cls.read_mode == ReadMode.parallel:
-        num_dofs_global = (
-            u.function_space.dofmap.index_map.size_global * u.function_space.dofmap.index_map_bs
-        )
-        dof_owner = index_owner(comm, input_dofmap.array.astype(np.int64), num_dofs_global)
-    else:
-        raise NotImplementedError(f"{backend_cls.read_mode} not implemented")
-
-    # --------------------Step 4-----------------------------------
-    # Read array from file and communicate them to input dofmap process
-    input_array, starting_pos = backend_cls.read_dofs(filename, comm, name, time, backend_args)
-
-    recv_array = send_dofs_and_recv_values(
-        input_dofmap.array.astype(np.int64), dof_owner, comm, input_array, starting_pos
-    )
-
-    # -------------------Step 5--------------------------------------
-    # Invert permutation of input data based on input perm
-    # Then apply current permutation to the local data
-    element = u.function_space.element
-    if element.needs_dof_transformations:
-        bs = u.function_space.dofmap.bs
-
-        # Read input cell permutations on dofmap process
-        local_input_range = compute_local_range(comm, num_cells_global)
-        input_local_cell_index = inc_cells - local_input_range[0]
-        input_perms = backend_cls.read_cell_perms(comm, filename, backend_args)
-
-        # Start by sorting data array by cell permutation
-        num_dofs_per_cell = input_dofmap.offsets[1:] - input_dofmap.offsets[:-1]
-        assert np.allclose(num_dofs_per_cell, num_dofs_per_cell[0])
-
-        # Sort dofmap by input local cell index
-        input_perms_sorted = input_perms[input_local_cell_index]
-        unrolled_dofmap_position = unroll_insert_position(
-            input_local_cell_index, num_dofs_per_cell[0]
-        )
-        dofmap_sorted_by_input = recv_array[unrolled_dofmap_position]
-
-        # First invert input data to reference element then transform to current mesh
-        element.Tt_apply(dofmap_sorted_by_input, input_perms_sorted, bs)
-        element.Tt_inv_apply(dofmap_sorted_by_input, inc_perms, bs)
-        # Compute invert permutation
-        inverted_perm = np.empty_like(unrolled_dofmap_position)
-        inverted_perm[unrolled_dofmap_position] = np.arange(
-            len(unrolled_dofmap_position), dtype=inverted_perm.dtype
-        )
-        recv_array = dofmap_sorted_by_input[inverted_perm]
-
-    # ------------------Step 6----------------------------------------
-    # For each dof owned by a process, find the local position in the dofmap.
-    V = u.function_space
-    local_cells, dof_pos = compute_dofmap_pos(V)
-    input_cells = V.mesh.topology.original_cell_index[local_cells]
-
-    if backend_cls.read_mode == ReadMode.serial:
-        owners = np.zeros(len(input_cells), dtype=np.int32)
-    elif backend_cls.read_mode == ReadMode.parallel:
-        owners = index_owner(V.mesh.comm, input_cells, num_cells_global)
-    else:
-        raise NotImplementedError(f"{backend_cls.read_mode} not implemented")
-
-    unique_owners, owner_count = np.unique(owners, return_counts=True)
-    # FIXME: In C++ use NBX to find neighbourhood
-    assert isinstance(V.mesh.comm, MPI.Intracomm)
-    sub_comm = V.mesh.comm.Create_dist_graph(
-        [V.mesh.comm.rank], [len(unique_owners)], unique_owners.tolist(), reorder=False
-    )
-    source, dest, _ = sub_comm.Get_dist_neighbors()
-    sub_comm.Free()
-
-    owned_values = send_dofmap_and_recv_values(
-        comm,
-        np.asarray(source, dtype=np.int32),
-        np.asarray(dest, dtype=np.int32),
-        owners,
-        owner_count.astype(np.int32),
-        input_cells,
-        dof_pos,
-        num_cells_global,
-        recv_array,
-        input_dofmap.offsets,
-    )
-    u.x.array[: len(owned_values)] = owned_values
-    u.x.scatter_forward()
 
 
 def read_mesh(
@@ -634,25 +504,6 @@ def write_mesh(
     )
 
 
-def _check_function_appendable(
-    filename: Path,
-    comm: MPI.Comm,
-    name: str,
-    backend: str | None,
-    backend_args: dict[str, Any] | None,
-):
-    """Check that the mesh and the function ``name`` in a file can be appended to."""
-    backend_cls = get_backend(backend)
-    check_appendable(
-        object_metadata(backend_cls, filename, comm, "mesh", None, backend_args),
-        f"The mesh '{get_mesh_name(backend_args)}' in {filename}",
-    )
-    check_appendable(
-        object_metadata(backend_cls, filename, comm, "function", name, backend_args),
-        f"Function '{name}' in {filename}",
-    )
-
-
 def write_function(
     filename: Path | str,
     u: dolfinx.fem.Function,
@@ -683,81 +534,17 @@ def write_function(
             input mesh file). Use the same value for every write to a file;
             see :ref:`input-ordering`.
     """
-    backend_args = with_mesh_name(backend_args, mesh_name)
-    n = u.name if name is None else name
-    logger.debug(f"Writing function checkpoint to {filename} for function {n} at time {time}")
-    logger.debug(f"Using {backend} backend with arguments {backend_args}")
-    if on_input_mesh:
-        fname = Path(filename)
-        comm = u.function_space.mesh.comm
-        function_data = create_function_data_on_original_mesh(u, name)
-        if mode == FileMode.append:
-            _check_function_appendable(fname, comm, function_data.name, backend, backend_args)
-        _internal_function_writer(
-            fname, comm, function_data, time, backend_args=backend_args, backend=backend, mode=mode
-        )
-        return
-    dofmap = u.function_space.dofmap
-    values = u.x.array
-    mesh = u.function_space.mesh
-    comm = mesh.comm
-    cell_perm = fenicsx_compat.cell_permutation_info(mesh.topology)
-    num_cells_local = mesh.topology.index_map(mesh.topology.dim).size_local
-    local_cell_range = mesh.topology.index_map(mesh.topology.dim).local_range
-    num_cells_global = mesh.topology.index_map(mesh.topology.dim).size_global
+    from .function_io import FunctionRequest, write_functions
 
-    # Convert local dofmap into global_dofmap
-    dmap = dofmap.list
-    num_dofs_per_cell = dmap.shape[1]
-    dofmap_bs = dofmap.bs
-    num_dofs_local_dmap = num_cells_local * num_dofs_per_cell * dofmap_bs
-    index_map_bs = dofmap.index_map_bs
-
-    # Unroll dofmap for block size
-    unrolled_dofmap = unroll_dofmap(dofmap.list[:num_cells_local, :], dofmap_bs)
-    dmap_loc = (unrolled_dofmap // index_map_bs).reshape(-1)
-    dmap_rem = (unrolled_dofmap % index_map_bs).reshape(-1)
-
-    # Convert imap index to global index
-    imap_global = dofmap.index_map.local_to_global(dmap_loc)
-    dofmap_global = imap_global * index_map_bs + dmap_rem
-    dofmap_imap = fenicsx_compat.create_index_map(
-        mesh.comm,
-        num_dofs_local_dmap,
-        np.empty(0, dtype=np.int64),
-        np.empty(0, dtype=np.int32),
-    )
-
-    # Compute dofmap offsets
-    local_dofmap_offsets = np.arange(num_cells_local + 1, dtype=np.int64)
-    local_dofmap_offsets[:] *= num_dofs_per_cell * dofmap_bs
-    local_dofmap_offsets += dofmap_imap.local_range[0]
-
-    num_dofs_global = dofmap.index_map.size_global * dofmap.index_map_bs
-    local_dof_range = np.asarray(dofmap.index_map.local_range) * dofmap.index_map_bs
-    num_dofs_local = local_dof_range[1] - local_dof_range[0]
-
-    # Create internal data structure for function data to write to file
-    function_data = FunctionData(
-        metadata=stamp(),
-        cell_permutations=cell_perm[:num_cells_local].copy(),
-        local_cell_range=local_cell_range,
-        num_cells_global=num_cells_global,
-        dofmap_array=dofmap_global,
-        dofmap_offsets=local_dofmap_offsets,
-        dofmap_range=dofmap_imap.local_range,
-        global_dofs_in_dofmap=dofmap_imap.size_global,
-        values=values[:num_dofs_local].copy(),
-        dof_range=(local_dof_range[0], local_dof_range[1]),
-        num_dofs_global=num_dofs_global,
-        name=name or u.name,
-    )
-    # Write to file
-    fname = Path(filename)
-    if mode == FileMode.append:
-        _check_function_appendable(fname, comm, function_data.name, backend, backend_args)
-    _internal_function_writer(
-        fname, comm, function_data, time, backend_args=backend_args, backend=backend, mode=mode
+    write_functions(
+        filename,
+        [FunctionRequest(u, name=name)],
+        time=time,
+        mode=mode,
+        backend_args=backend_args,
+        backend=backend,
+        mesh_name=mesh_name,
+        on_input_mesh=on_input_mesh,
     )
 
 
